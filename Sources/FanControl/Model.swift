@@ -73,6 +73,7 @@ final class AppModel {
     @ObservationIgnored private var lastSent: [Int: Double] = [:]   // -1 means "auto sent"
     @ObservationIgnored private var loaded = false
     @ObservationIgnored private var inFlight: Set<Int> = []        // fans with a helper call running
+    @ObservationIgnored private let helper = HelperConnection()
     /// Above this temperature every manually controlled fan runs at max.
     static let safetyTemp: Double = 95
     var safetyActive = false
@@ -146,7 +147,11 @@ final class AppModel {
 
     func applyControl(force: Bool) {
         guard loaded, helperInstalled else { return }
+        guard ensureHelper() else { return }
+        helper.send("ping")   // heartbeat for the helper's watchdog
+
         // Thermal safety with hysteresis: on at 95 °C, off below 90 °C.
+        // (The helper enforces the same rule on its own.)
         let hottest = sensors.filter { ["cpu", "gpu", "cpu-intel", "gpu-intel"].contains($0.id) }.compactMap(\.value).max() ?? 0
         if hottest >= Self.safetyTemp { safetyActive = true } else if hottest < Self.safetyTemp - 5 { safetyActive = false }
 
@@ -157,30 +162,56 @@ final class AppModel {
                 let drifted = fan.smcMode != 1   // e.g. SMC reset it after sleep
                 if force || drifted || prev == nil || prev == -1 || abs(prev! - rounded) >= 50 {
                     lastSent[fan.id] = rounded
-                    run(fan.id, ["set", "\(fan.id)", "\(Int(rounded))"])
+                    send(fan.id, "set \(fan.id) \(Int(rounded))")
                 }
             } else if let prev = lastSent[fan.id], prev != -1 {
                 lastSent[fan.id] = -1
-                run(fan.id, ["auto", "\(fan.id)"])
+                send(fan.id, "auto \(fan.id)")
             } else if lastSent[fan.id] == nil, fan.smcMode == 1 {
                 // Left in manual mode by a previous crash/force-quit: hand it back.
                 lastSent[fan.id] = -1
-                run(fan.id, ["auto", "\(fan.id)"])
+                send(fan.id, "auto \(fan.id)")
             }
         }
     }
 
-    private func run(_ fan: Int, _ args: [String]) {
-        inFlight.insert(fan)
-        Helper.run(args) { [weak self] err in
-            Task { @MainActor in
-                guard let self else { return }
-                self.inFlight.remove(fan)
-                self.lastError = err
-                if err != nil { self.lastSent[fan] = nil }   // retry on next tick
-                if err == Helper.killedMessage { self.helperInstalled = false }
-            }
+    /// Starts the watchdog helper if needed. Returns false if it can't run.
+    private func ensureHelper() -> Bool {
+        if helper.isRunning { return true }
+        helper.onLine = { [weak self] line in self?.handleHelperLine(line) }
+        helper.onExit = { [weak self] killed in
+            guard let self else { return }
+            self.inFlight.removeAll()
+            self.lastSent = [:]   // helper restored auto on exit; re-apply on next tick
+            if killed { self.lastError = Helper.killedMessage; self.helperInstalled = false }
         }
+        do { try helper.start(); return true } catch {
+            lastError = "\(error)"
+            return false
+        }
+    }
+
+    private func handleHelperLine(_ line: String) {
+        let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
+        guard let kind = parts.first else { return }
+        switch kind {
+        case "ok":
+            // "ok set <fan> <rpm>" / "ok auto <fan|all>"
+            if parts.count > 2, let fan = Int(parts[2].split(separator: " ").first ?? "") { inFlight.remove(fan) }
+            if parts.count > 2, parts[2] == "all" { inFlight.removeAll() }
+            lastError = nil
+        case "err":
+            // "err <fan> <message>"
+            if parts.count > 1, let fan = Int(parts[1]) { inFlight.remove(fan); lastSent[fan] = nil }
+            lastError = parts.count > 2 ? parts[2] : line
+        default:
+            break   // "info …" lines
+        }
+    }
+
+    private func send(_ fan: Int, _ command: String) {
+        inFlight.insert(fan)
+        if !helper.send(command) { inFlight.remove(fan); lastSent[fan] = nil }
     }
 
     func setAllAuto() {
@@ -221,7 +252,8 @@ final class AppModel {
 
     /// Called on quit: hand fans back to macOS.
     func restoreAuto() {
-        if helperInstalled { _ = Helper.runSync(["auto", "all"]) }
+        if helper.isRunning { helper.stop() }
+        else if helperInstalled { _ = Helper.runOnce(["auto", "all"]) }
     }
 
     func installHelper() {

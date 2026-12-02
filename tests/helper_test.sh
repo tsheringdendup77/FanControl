@@ -15,4 +15,24 @@ check "fan 0 stays manual after fan 1 auto" "$(mode 0)" "1"
 "$H" set 5 3000 2>/dev/null; check "bad fan index rejected" "$?" "1"
 "$H" auto all >/dev/null; sleep 4
 check "all fans back to system" "$( [ "$(mode 0)" != 1 ] && [ "$(mode 1)" != 1 ] && echo yes )" "yes"
+
+# --- Watchdog: a "fake app" holds the helper open, then dies with SIGKILL.
+fifo=$(mktemp -u); mkfifo "$fifo"
+"$H" serve < "$fifo" > /dev/null 2>&1 &
+exec 3> "$fifo"                       # this shell is the "app"
+echo "set 0 4000" >&3; sleep 7
+check "serve: fan 0 manual" "$(mode 0)" "1"
+exec 3>&-                             # app disappears (same as crash / force quit)
+sleep 3
+check "watchdog: app exit returns fan to system" "$( [ "$(mode 0)" != 1 ] && echo yes )" "yes"
+
+"$H" serve < "$fifo" > /dev/null 2>&1 &
+exec 3> "$fifo"
+echo "set 0 4000" >&3; sleep 7
+check "serve: fan 0 manual again" "$(mode 0)" "1"
+sleep 12                              # no heartbeat for >10 s (app frozen)
+check "watchdog: frozen app returns fan to system" "$( [ "$(mode 0)" != 1 ] && echo yes )" "yes"
+exec 3>&-; rm -f "$fifo"; sleep 1
+
+"$H" auto all >/dev/null
 echo "$pass passed, $fail failed"

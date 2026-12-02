@@ -1,45 +1,204 @@
 import Foundation
 import SMCKit
 
-// Small CLI used by the app for privileged writes. Only touches fan keys.
-// Usage:
-//   smcfan list
-//   smcfan keys [prefix]
-//   smcfan auto <fan|all>
-//   smcfan set <fan> <rpm>
+// Privileged fan helper (installed setuid root).
+//
+//   smcfan list                 show fans
+//   smcfan keys [prefix]        dump SMC keys (read-only)
+//   smcfan set <fan> <rpm>      one-shot manual speed
+//   smcfan auto <fan|all>       one-shot return to system control
+//   smcfan serve                watchdog mode used by the app (see below)
+//
+// Hardware-safety rules enforced here, independent of the app:
+//   * Only the keys F<n>Md, F<n>Tg and Ftst can ever be written.
+//   * Speeds are clamped to the fan's own SMC-reported min/max; if that range
+//     can't be read or looks wrong, nothing is written.
+//   * In serve mode, fans are handed back to macOS when the app exits, crashes,
+//     is force-quit, or stops sending heartbeats for 10 s, and manual fans are
+//     forced to max while the CPU/GPU is at or above 95 °C.
+
+setvbuf(stdout, nil, _IOLBF, 0)
 
 func die(_ msg: String) -> Never {
     FileHandle.standardError.write((msg + "\n").data(using: .utf8)!)
     exit(1)
 }
 
-let args = CommandLine.arguments.dropFirst()
-guard let cmd = args.first else { die("usage: smcfan list | keys [prefix] | auto <fan|all> | set <fan> <rpm>") }
 let smc: SMC
 do { smc = try SMC() } catch { die("\(error)") }
 let fanCount = Int(smc.double("FNum") ?? 0)
 
-func fanIndex(_ s: String?) -> Int {
-    guard let s, let i = Int(s), i >= 0, i < fanCount else { die("invalid fan index (have \(fanCount) fans)") }
+struct HelperError: Error, CustomStringConvertible { let description: String }
+
+// MARK: Safe write layer
+
+/// The only SMC keys this program is allowed to write.
+func isAllowedKey(_ key: String) -> Bool {
+    if key == "Ftst" { return true }
+    let c = Array(key)
+    return c.count == 4 && c[0] == "F" && c[1].isNumber && Int(String(c[1]))! < fanCount
+        && (key.hasSuffix("Md") || key.hasSuffix("Tg"))
+}
+
+func safeWrite(_ key: String, _ value: Double) throws {
+    guard isAllowedKey(key) else { throw HelperError(description: "refusing to write non-fan key \(key)") }
+    try smc.write(key, value: value)
+}
+
+func fanIndex(_ s: String?) throws -> Int {
+    guard let s, let i = Int(s), i >= 0, i < fanCount else { throw HelperError(description: "invalid fan index (have \(fanCount) fans)") }
     return i
 }
 
-/// Puts the fan into forced/manual mode. On Apple Silicon the SMC may refuse
-/// mode changes until the "Ftst" (fan test) unlock key is set.
-func enterManual(_ i: Int) throws {
-    let modeKey = "F\(i)Md"
-    if (try? smc.write(modeKey, value: 1)) != nil { return }
-    if (try? smc.read("Ftst")) != nil { try? smc.write("Ftst", value: 1) }
-    for _ in 0..<40 {
-        if (try? smc.write(modeKey, value: 1)) != nil { return }
-        usleep(250_000)
-    }
-    try smc.write(modeKey, value: 1)
+/// The fan's own supported range, or nil if it can't be trusted.
+func fanRange(_ i: Int) -> ClosedRange<Double>? {
+    guard let mn = smc.double("F\(i)Mn"), let mx = smc.double("F\(i)Mx"),
+          mn > 0, mx > mn, mx <= 20000 else { return nil }
+    return mn...mx
 }
 
-func setAuto(_ i: Int) throws {
-    try smc.write("F\(i)Md", value: 0)
+func isManual(_ i: Int) -> Bool { smc.double("F\(i)Md") == 1 }
+
+/// Puts the fan into manual mode. On Apple Silicon the SMC refuses mode
+/// changes until the "Ftst" unlock key is set.
+func enterManual(_ i: Int) throws {
+    let modeKey = "F\(i)Md"
+    if (try? safeWrite(modeKey, 1)) != nil { return }
+    if (try? smc.read("Ftst")) != nil { try? safeWrite("Ftst", 1) }
+    for _ in 0..<40 {
+        if (try? safeWrite(modeKey, 1)) != nil { return }
+        usleep(250_000)
+    }
+    try safeWrite(modeKey, 1)
 }
+
+@discardableResult
+func setRPM(_ i: Int, _ rpm: Double) throws -> Double {
+    guard let range = fanRange(i) else { throw HelperError(description: "fan \(i) reports an invalid speed range; not changing it") }
+    let clamped = min(range.upperBound, max(range.lowerBound, rpm))
+    try enterManual(i)
+    try safeWrite("F\(i)Tg", clamped)
+    return clamped
+}
+
+func setAuto(_ targets: [Int]) throws {
+    for i in targets where isManual(i) { try safeWrite("F\(i)Md", 0) }
+    // Clear the unlock only once no fan is left in manual mode.
+    if !(0..<fanCount).contains(where: isManual), (try? smc.read("Ftst")) != nil {
+        try? safeWrite("Ftst", 0)
+    }
+}
+
+func restoreAll() { try? setAuto(Array(0..<fanCount)) }
+
+// MARK: Thermal guard
+
+let guardTemp = 95.0
+let intelKeys: Set = ["TC0P", "TC0D", "TC0E", "TC0F", "TG0P", "TG0D"]
+let guardKeys: [String] = smc.allKeys().filter { k in
+    (k.hasPrefix("Tp") || k.hasPrefix("Tg") || intelKeys.contains(k)) && smc.double(k) != nil
+}
+func hottest() -> Double? {
+    guardKeys.compactMap { smc.double($0) }.filter { $0 > 5 && $0 < 150 }.max()
+}
+
+// MARK: Serve (watchdog) mode
+
+nonisolated(unsafe) var gotSignal: Int32 = 0
+
+func serve() -> Never {
+    signal(SIGTERM) { _ in gotSignal = 1 }
+    signal(SIGINT) { _ in gotSignal = 1 }
+    signal(SIGHUP) { _ in gotSignal = 1 }
+    signal(SIGPIPE, SIG_IGN)
+
+    let heartbeatTimeout: TimeInterval = 10
+    var lastHeard = Date()
+    var released = false          // fans were handed back after a missed heartbeat
+    var guardActive = false
+    var buffer = Data()
+
+    func shutdown(_ why: String) -> Never {
+        restoreAll()
+        FileHandle.standardError.write("smcfan: \(why), fans returned to system control\n".data(using: .utf8)!)
+        exit(0)
+    }
+
+    func reply(_ s: String) { print(s) }
+
+    func handle(_ line: String) {
+        let parts = line.split(separator: " ").map(String.init)
+        guard let cmd = parts.first else { return }
+        do {
+            switch cmd {
+            case "ping":
+                break
+            case "set":
+                let i = try fanIndex(parts.dropFirst().first)
+                guard let rpm = Double(parts.dropFirst(2).first ?? "") else { throw HelperError(description: "missing rpm") }
+                let target = guardActive ? (fanRange(i)?.upperBound ?? rpm) : rpm
+                let applied = try setRPM(i, target)
+                reply("ok set \(i) \(Int(applied))")
+            case "auto":
+                let t = parts.dropFirst().first
+                if t == "all" { try setAuto(Array(0..<fanCount)); reply("ok auto all") }
+                else { let i = try fanIndex(t); try setAuto([i]); reply("ok auto \(i)") }
+            default:
+                throw HelperError(description: "unknown command \(cmd)")
+            }
+        } catch {
+            reply("err \(parts.dropFirst().first ?? "-") \(error)")
+        }
+    }
+
+    while true {
+        if gotSignal != 0 { shutdown("terminated") }
+
+        var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+        let r = poll(&pfd, 1, 1000)
+        if r > 0 {
+            var chunk = [UInt8](repeating: 0, count: 4096)
+            let n = read(STDIN_FILENO, &chunk, chunk.count)
+            if n <= 0 { shutdown("app disconnected") }      // app quit, crashed or was killed
+            buffer.append(contentsOf: chunk[0..<n])
+            lastHeard = Date()
+            if released { released = false; reply("info heartbeat resumed") }
+            while let nl = buffer.firstIndex(of: 0x0A) {
+                let line = String(decoding: buffer[buffer.startIndex..<nl], as: UTF8.self)
+                buffer.removeSubrange(buffer.startIndex...nl)
+                handle(line.trimmingCharacters(in: .whitespaces))
+            }
+        }
+
+        // Heartbeat: if the app hangs, give the fans back to macOS.
+        if !released, Date().timeIntervalSince(lastHeard) > heartbeatTimeout {
+            restoreAll()
+            released = true
+            reply("info app not responding, fans returned to system control")
+        }
+
+        // Thermal guard: manual fans go to max while hot (hysteresis 5 °C).
+        if let t = hottest() {
+            if t >= guardTemp, !guardActive {
+                guardActive = true
+                reply("info thermal guard on at \(Int(t)) C")
+            } else if t < guardTemp - 5, guardActive {
+                guardActive = false
+                reply("info thermal guard off")
+            }
+            if guardActive {
+                for i in 0..<fanCount where isManual(i) {
+                    if let mx = fanRange(i)?.upperBound, (smc.double("F\(i)Tg") ?? 0) < mx { try? safeWrite("F\(i)Tg", mx) }
+                }
+            }
+        }
+    }
+}
+
+// MARK: CLI
+
+let args = Array(CommandLine.arguments.dropFirst())
+guard let cmd = args.first else { die("usage: smcfan list | keys [prefix] | set <fan> <rpm> | auto <fan|all> | serve") }
 
 do {
     switch cmd {
@@ -56,24 +215,16 @@ do {
                 print("\(k) [\(v.type)] \(v.double.map { String(format: "%.2f", $0) } ?? v.bytes.map { String(format: "%02x", $0) }.joined())")
             }
         }
-    case "auto":
-        let target = args.dropFirst().first
-        let fans = target == "all" ? Array(0..<fanCount) : [fanIndex(target)]
-        // Only fans that are actually in manual mode; the SMC rejects writes otherwise.
-        for i in fans where smc.double("F\(i)Md") == 1 { try setAuto(i) }
-        // Clear the unlock only when no fan is left in manual mode, otherwise
-        // the other fans would be thrown back to system control too.
-        let anyManual = (0..<fanCount).contains { smc.double("F\($0)Md") == 1 }
-        if !anyManual, (try? smc.read("Ftst")) != nil { try? smc.write("Ftst", value: 0) }
-        print("ok")
     case "set":
-        let i = fanIndex(args.dropFirst().first)
+        let i = try fanIndex(args.dropFirst().first)
         guard let rpm = Double(args.dropFirst(2).first ?? "") else { die("missing rpm") }
-        let mn = smc.double("F\(i)Mn") ?? 0, mx = smc.double("F\(i)Mx") ?? 6000
-        let clamped = max(mn, min(mx, rpm))
-        try enterManual(i)
-        try smc.write("F\(i)Tg", value: clamped)
-        print("ok \(Int(clamped))")
+        print("ok \(Int(try setRPM(i, rpm)))")
+    case "auto":
+        let t = args.dropFirst().first
+        try setAuto(t == "all" ? Array(0..<fanCount) : [try fanIndex(t)])
+        print("ok")
+    case "serve":
+        serve()
     default:
         die("unknown command \(cmd)")
     }

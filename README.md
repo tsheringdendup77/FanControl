@@ -16,11 +16,7 @@
   - **Constant RPM**: pick a fixed speed with a slider.
   - **Sensor-based**: choose a sensor plus a start and a full-speed temperature, and the fan speeds up smoothly in between.
 - **Menu bar control**: one-click **Auto**, **Custom** (your saved speed) and **Max** for all fans.
-- **Safety built in**:
-  - Fans go back to Auto when you quit.
-  - Fans left in manual mode by a crash are released when the app starts again.
-  - If the CPU or GPU reaches **95 °C**, manually controlled fans are forced to max.
-  - Speeds always stay within your fans' supported range.
+- **Hardware safety built in** (see [Hardware safety](#hardware-safety)).
 
 ## Requirements
 
@@ -102,11 +98,12 @@ The helper can also be used directly from Terminal:
 H="/Library/Application Support/FanControl/smcfan"
 "$H" list           # show fans: actual / min / max / target RPM and mode
 "$H" set 0 4000     # set fan 0 to 4000 RPM (limited to the fan's range)
+                    # (one-shot commands are NOT watched; run "auto all" when done)
 "$H" auto all       # hand all fans back to macOS
 "$H" keys T         # dump temperature sensor keys
 ```
 
-Hardware test: `tests/helper_test.sh` checks the installed helper against your real fans. The fans briefly spin up and end in Auto.
+Hardware test: `tests/helper_test.sh` checks the installed helper against your real fans, including the watchdog (app crash and freeze). It takes about 45 seconds, and the fans briefly spin up and end in Auto.
 
 ## Troubleshooting
 
@@ -119,11 +116,27 @@ Hardware test: `tests/helper_test.sh` checks the installed helper against your r
 | Fans keep fighting / jumping | Don't run FanControl at the same time as another fan app (e.g. Macs Fan Control). |
 | `xcrun: error` when building | Run `xcode-select --install` (step 1). |
 
-## Notes and caveats
+## Hardware safety
 
-- **Use at your own risk.** The app talks directly to the SMC, the Mac's System Management Controller. macOS and the SMC keep their own thermal protection, but running fans at low fixed speeds under heavy load will make your Mac hotter and slower.
-- Running fans constantly at high speed causes more wear and uses more battery than Auto. **Sensor-based** mode is the best everyday choice.
-- The helper is installed *setuid root* so the app can change fan speeds without asking for your password each time. It only accepts fan commands, but any local user or program on the Mac can use it to change fan speeds.
+FanControl is designed so it **can't leave your Mac in a harmful state**, even if the app crashes:
+
+| Protection | How |
+|---|---|
+| Fans can never be stopped or set too slow | Every speed is limited to the min–max range the Mac itself reports (e.g. 2317–6800 RPM). If that range can't be read or looks wrong, nothing is changed. |
+| Only fan settings can be changed | The helper refuses to write anything except the three fan keys (`F<n>Md`, `F<n>Tg`, `Ftst`). |
+| App quits, crashes or is force-quit | The helper is a watchdog tied to the app. The moment the app goes away, fans are handed back to macOS. |
+| App freezes | The app checks in every 2 s. If it is silent for 10 s, fans are handed back to macOS. |
+| Mac gets hot | At **95 °C** (CPU/GPU), all manually controlled fans go to max until it drops below 90 °C. This is enforced both in the app and in the helper. |
+| Restart | Fan settings live in the SMC's working memory, not permanent storage. A restart always resets them to macOS defaults, and nothing is ever written to the Mac's firmware. |
+
+macOS's own protection also stays active: if the chip gets too hot, macOS slows it down and, in the extreme, shuts the Mac off.
+
+**What to keep in mind**
+
+- Running fans at high speed all the time causes more fan wear and uses more battery than Auto, just as a Mac working hard would. **Sensor-based** mode is the best everyday choice.
+- A low *Constant RPM* under heavy load makes the Mac warmer and can slow it down (up to the 95 °C guard).
+- The helper is installed *setuid root* so speeds can change without a password prompt each time. Any local user or program can use it to change fan speeds, but only within the limits above.
+- This is a hobby project, not an Apple product. Use at your own risk.
 
 ## How it works
 

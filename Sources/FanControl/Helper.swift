@@ -1,10 +1,13 @@
 import Foundation
 
 /// The privileged helper is the `smcfan` CLI installed setuid-root, since
-/// writing SMC keys requires root.
+/// writing SMC keys requires root. The app keeps one `smcfan serve` process
+/// running; it acts as a watchdog that hands fans back to macOS if the app
+/// quits, crashes, is force-quit or hangs.
 enum Helper {
     static let installedPath = "/Library/Application Support/FanControl/smcfan"
     static var bundledPath: String? { Bundle.main.path(forResource: "smcfan", ofType: nil) }
+    static let killedMessage = "The helper was blocked by macOS. Click Install Helper to reinstall it."
 
     static var isInstalled: Bool {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: installedPath),
@@ -31,29 +34,86 @@ enum Helper {
         NSAppleScript(source: script)?.executeAndReturnError(&err)
         if let err { throw InstallError(description: (err[NSAppleScript.errorMessage] as? String) ?? "Install cancelled") }
     }
+}
 
-    static let killedMessage = "The helper was blocked by macOS. Click Install Helper to reinstall it."
+/// A long-running `smcfan serve` process. Commands go in on stdin, replies come
+/// back on stdout as lines: "ok <cmd> <fan> …", "err <fan> <message>", "info …".
+final class HelperConnection: @unchecked Sendable {
+    private var process: Process?
+    private var input: FileHandle?
+    private var buffer = Data()
+    private let lock = NSLock()
 
-    private static let queue = DispatchQueue(label: "fancontrol.helper")
+    /// Called on the main queue with each reply line.
+    var onLine: (@MainActor (String) -> Void)?
+    /// Called on the main queue when the helper exits unexpectedly (true = killed by a signal).
+    var onExit: (@MainActor (_ killed: Bool) -> Void)?
 
-    static func run(_ args: [String], completion: @escaping @Sendable (String?) -> Void) {
-        queue.async { completion(runSync(args)) }
+    var isRunning: Bool { lock.withLock { process?.isRunning ?? false } }
+
+    func start() throws {
+        lock.lock(); defer { lock.unlock() }
+        if process?.isRunning == true { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: Helper.installedPath)
+        p.arguments = ["serve"]
+        let inPipe = Pipe(), outPipe = Pipe()
+        p.standardInput = inPipe
+        p.standardOutput = outPipe
+        p.standardError = FileHandle.nullDevice
+        outPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let data = h.availableData
+            guard let self, !data.isEmpty else { return }
+            self.consume(data)
+        }
+        p.terminationHandler = { [weak self] proc in
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            let killed = proc.terminationReason == .uncaughtSignal
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.onExit?(killed) } }
+        }
+        try p.run()
+        process = p
+        input = inPipe.fileHandleForWriting
     }
 
-    /// Returns nil on success, otherwise an error message.
+    private func consume(_ data: Data) {
+        var lines: [String] = []
+        lock.withLock {
+            buffer.append(data)
+            while let nl = buffer.firstIndex(of: 0x0A) {
+                lines.append(String(decoding: buffer[buffer.startIndex..<nl], as: UTF8.self))
+                buffer.removeSubrange(buffer.startIndex...nl)
+            }
+        }
+        DispatchQueue.main.async { MainActor.assumeIsolated { for l in lines { self.onLine?(l) } } }
+    }
+
     @discardableResult
-    static func runSync(_ args: [String]) -> String? {
+    func send(_ command: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let input, process?.isRunning == true else { return false }
+        do { try input.write(contentsOf: Data((command + "\n").utf8)); return true } catch { return false }
+    }
+
+    /// Hand fans back and wait briefly for the helper to finish (used on quit).
+    func stop() {
+        send("auto all")
+        lock.withLock { try? input?.close(); input = nil }   // EOF → helper restores and exits
+        let deadline = Date().addingTimeInterval(3)
+        while isRunning && Date() < deadline { usleep(50_000) }
+    }
+}
+
+extension Helper {
+    /// One-shot command (used only as a fallback on quit).
+    static func runOnce(_ args: [String]) -> Int32 {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: installedPath)
         p.arguments = args
-        let errPipe = Pipe()
-        p.standardError = errPipe
-        p.standardOutput = Pipe()
-        do { try p.run() } catch { return "\(error)" }
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return -1 }
         p.waitUntilExit()
-        if p.terminationReason == .uncaughtSignal { return killedMessage }
-        if p.terminationStatus == 0 { return nil }
-        let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        return msg.trimmingCharacters(in: .whitespacesAndNewlines)
+        return p.terminationStatus
     }
 }
