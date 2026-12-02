@@ -106,6 +106,25 @@ func hottest() -> Double? {
 
 nonisolated(unsafe) var gotSignal: Int32 = 0
 
+/// Thread-safe hand-off of stdin data from the reader thread (nil = EOF).
+final class Inbox: @unchecked Sendable {
+    private let cond = NSCondition()
+    private var items: [Data] = []
+    private var eof = false
+    func push(_ d: Data?) {
+        cond.lock()
+        if let d { items.append(d) } else { eof = true }
+        cond.signal()
+        cond.unlock()
+    }
+    func wait(timeout: TimeInterval) -> ([Data], Bool) {
+        cond.lock(); defer { cond.unlock() }
+        if items.isEmpty && !eof { _ = cond.wait(until: Date().addingTimeInterval(timeout)) }
+        let out = items; items = []
+        return (out, eof)
+    }
+}
+
 func serve() -> Never {
     signal(SIGTERM) { _ in gotSignal = 1 }
     signal(SIGINT) { _ in gotSignal = 1 }
@@ -151,16 +170,25 @@ func serve() -> Never {
         }
     }
 
+    // Read stdin on its own thread with blocking read(), which reliably reports
+    // EOF for pipes and FIFOs (poll() does not report hang-up on FIFOs on macOS).
+    let inbox = Inbox()
+    Thread.detachNewThread {
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = read(STDIN_FILENO, &chunk, chunk.count)
+            if n < 0 && errno == EINTR { continue }
+            if n <= 0 { inbox.push(nil); return }
+            inbox.push(Data(chunk[0..<n]))
+        }
+    }
+
     while true {
         if gotSignal != 0 { shutdown("terminated") }
 
-        var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
-        let r = poll(&pfd, 1, 1000)
-        if r > 0 {
-            var chunk = [UInt8](repeating: 0, count: 4096)
-            let n = read(STDIN_FILENO, &chunk, chunk.count)
-            if n <= 0 { shutdown("app disconnected") }      // app quit, crashed or was killed
-            buffer.append(contentsOf: chunk[0..<n])
+        let (chunks, eof) = inbox.wait(timeout: 1)
+        if !chunks.isEmpty {
+            for c in chunks { buffer.append(c) }
             lastHeard = Date()
             if released { released = false; reply("info heartbeat resumed") }
             while let nl = buffer.firstIndex(of: 0x0A) {
@@ -169,6 +197,7 @@ func serve() -> Never {
                 handle(line.trimmingCharacters(in: .whitespaces))
             }
         }
+        if eof { shutdown("app disconnected") }       // app quit, crashed or was killed
 
         // Heartbeat: if the app hangs, give the fans back to macOS.
         if !released, Date().timeIntervalSince(lastHeard) > heartbeatTimeout {
