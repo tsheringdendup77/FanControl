@@ -8,7 +8,7 @@ mode() { "$H" list | awk -v f="fan $1" '$0 ~ f {sub("mode=","",$NF); print $NF}'
 osascript -e 'quit app "FanControl"' 2>/dev/null; sleep 2
 
 saved=$(defaults export local.fancontrol - 2>/dev/null)
-cfg='[0,{"mode":"fixed","rpm":4000,"sensorID":"cpu","startTemp":50,"maxTemp":85}]'
+cfg='{"0":{"mode":"fixed","rpm":4000,"sensorID":"cpu","startTemp":50,"maxTemp":85}}'
 defaults write local.fancontrol fanConfigs -data "$(printf '%s' "$cfg" | xxd -p | tr -d '\n')"
 
 open "$APP"; sleep 10
