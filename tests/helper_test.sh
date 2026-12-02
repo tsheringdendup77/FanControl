@@ -1,38 +1,43 @@
 #!/bin/bash
-# Real-hardware test of the installed helper. Fans end in Auto.
+# Real-hardware test of the installed helper (~60 s). Fans end in Auto.
+# Quit FanControl before running, or it will fight the test.
 H="/Library/Application Support/FanControl/smcfan"
 mode() { "$H" list | awk -v f="fan $1" '$0 ~ f {sub("mode=","",$NF); print $NF}'; }
 pass=0; fail=0
 check() { if [ "$2" = "$3" ]; then echo "PASS $1"; pass=$((pass+1)); else echo "FAIL $1 (got $2, want $3)"; fail=$((fail+1)); fi; }
+not_manual() { [ "$(mode "$1")" != 1 ] && echo yes; }
+
+# A "fake app": a serve process fed from a FIFO on fd 3, replies in $LOG.
+LOG=$(mktemp); FIFO=$(mktemp -u)
+start_serve() { mkfifo "$FIFO"; "$H" serve < "$FIFO" > "$LOG" 2>&1 & exec 3> "$FIFO"; }
+stop_serve()  { exec 3>&-; rm -f "$FIFO"; sleep 3; }
+send() { echo "$*" >&3; }
+last_reply() { grep -E "^(ok|err)" "$LOG" | tail -1; }
+
+pgrep -x FanControl >/dev/null && { echo "Quit FanControl first."; exit 1; }
 
 "$H" auto all >/dev/null; check "auto when already auto succeeds" "$?" "0"
-"$H" set 0 3500 >/dev/null; "$H" set 1 3500 >/dev/null; sleep 2
+"$H" set 0 3000 >/dev/null 2>&1; check "one-shot set refused without sudo" "$?" "1"
+
+start_serve
+send set 0 3500; send set 1 3500; sleep 8
 check "fan 0 manual" "$(mode 0)" "1"; check "fan 1 manual" "$(mode 1)" "1"
-"$H" auto 1 >/dev/null; sleep 4
-check "fan 1 back to system" "$( [ "$(mode 1)" != 1 ] && echo yes )" "yes"
+send auto 1; sleep 4
+check "fan 1 back to system" "$(not_manual 1)" "yes"
 check "fan 0 stays manual after fan 1 auto" "$(mode 0)" "1"
-"$H" set 0 99999 | grep -q "ok 6800"; check "rpm clamped to max" "$?" "0"
-"$H" set 5 3000 2>/dev/null; check "bad fan index rejected" "$?" "1"
-"$H" auto all >/dev/null; sleep 4
-check "all fans back to system" "$( [ "$(mode 0)" != 1 ] && [ "$(mode 1)" != 1 ] && echo yes )" "yes"
+send set 0 99999; sleep 1; check "rpm clamped to max" "$(last_reply)" "ok set 0 6800"
+send set 0 nan;   sleep 1; check "nan rejected" "$(last_reply | cut -d' ' -f1)" "err"
+send set 5 3000;  sleep 1; check "bad fan index rejected" "$(last_reply | cut -d' ' -f1)" "err"
+stop_serve
+check "watchdog: app exit returns fan to system" "$(not_manual 0)" "yes"
 
-# --- Watchdog: a "fake app" holds the helper open, then dies with SIGKILL.
-fifo=$(mktemp -u); mkfifo "$fifo"
-"$H" serve < "$fifo" > /dev/null 2>&1 &
-exec 3> "$fifo"                       # this shell is the "app"
-echo "set 0 4000" >&3; sleep 7
-check "serve: fan 0 manual" "$(mode 0)" "1"
-exec 3>&-                             # app disappears (same as crash / force quit)
-sleep 3
-check "watchdog: app exit returns fan to system" "$( [ "$(mode 0)" != 1 ] && echo yes )" "yes"
-
-"$H" serve < "$fifo" > /dev/null 2>&1 &
-exec 3> "$fifo"
-echo "set 0 4000" >&3; sleep 7
+start_serve
+send set 0 4000; sleep 7
 check "serve: fan 0 manual again" "$(mode 0)" "1"
-sleep 12                              # no heartbeat for >10 s (app frozen)
-check "watchdog: frozen app returns fan to system" "$( [ "$(mode 0)" != 1 ] && echo yes )" "yes"
-exec 3>&-; rm -f "$fifo"; sleep 1
+sleep 12                               # no heartbeat for >10 s (app frozen)
+check "watchdog: frozen app returns fan to system" "$(not_manual 0)" "yes"
+stop_serve
 
-"$H" auto all >/dev/null
+"$H" auto all >/dev/null; rm -f "$LOG"
 echo "$pass passed, $fail failed"
+[ "$fail" = 0 ]

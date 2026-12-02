@@ -5,7 +5,7 @@ import SMCKit
 //
 //   smcfan list                 show fans
 //   smcfan keys [prefix]        dump SMC keys (read-only)
-//   smcfan set <fan> <rpm>      one-shot manual speed
+//   smcfan set <fan> <rpm>      one-shot manual speed (real root/sudo only)
 //   smcfan auto <fan|all>       one-shot return to system control
 //   smcfan serve                watchdog mode used by the app (see below)
 //
@@ -36,8 +36,8 @@ struct HelperError: Error, CustomStringConvertible { let description: String }
 func isAllowedKey(_ key: String) -> Bool {
     if key == "Ftst" { return true }
     let c = Array(key)
-    return c.count == 4 && c[0] == "F" && c[1].isNumber && Int(String(c[1]))! < fanCount
-        && (key.hasSuffix("Md") || key.hasSuffix("Tg"))
+    guard c.count == 4, c[0] == "F", let n = c[1].wholeNumberValue, c[1].isASCII else { return false }
+    return n < fanCount && (key.hasSuffix("Md") || key.hasSuffix("Tg"))
 }
 
 func safeWrite(_ key: String, _ value: Double) throws {
@@ -74,6 +74,7 @@ func enterManual(_ i: Int) throws {
 
 @discardableResult
 func setRPM(_ i: Int, _ rpm: Double) throws -> Double {
+    guard rpm.isFinite else { throw HelperError(description: "invalid rpm") }
     guard let range = fanRange(i) else { throw HelperError(description: "fan \(i) reports an invalid speed range; not changing it") }
     let clamped = min(range.upperBound, max(range.lowerBound, rpm))
     try enterManual(i)
@@ -95,9 +96,12 @@ func restoreAll() { try? setAuto(Array(0..<fanCount)) }
 
 let guardTemp = 95.0
 let intelKeys: Set = ["TC0P", "TC0D", "TC0E", "TC0F", "TG0P", "TG0D"]
-let guardKeys: [String] = smc.allKeys().filter { k in
-    (k.hasPrefix("Tp") || k.hasPrefix("Tg") || intelKeys.contains(k)) && smc.double(k) != nil
-}
+let guardKeys: [String] = {
+    let all = smc.allKeys().filter { $0.hasPrefix("T") && smc.double($0) != nil }
+    let known = all.filter { $0.hasPrefix("Tp") || $0.hasPrefix("Tg") || intelKeys.contains($0) }
+    // Unknown Mac model: fall back to every temperature sensor rather than none.
+    return known.isEmpty ? all : known
+}()
 func hottest() -> Double? {
     guardKeys.compactMap { smc.double($0) }.filter { $0 > 5 && $0 < 150 }.max()
 }
@@ -207,10 +211,12 @@ func serve() -> Never {
         }
 
         // Thermal guard: manual fans go to max while hot (hysteresis 5 °C).
-        if let t = hottest() {
+        // If no temperature can be read at all, assume the worst.
+        do {
+            let t = hottest() ?? .infinity
             if t >= guardTemp, !guardActive {
                 guardActive = true
-                reply("info thermal guard on at \(Int(t)) C")
+                reply(t.isFinite ? "info thermal guard on at \(Int(t)) C" : "info thermal guard on: no temperature readings")
             } else if t < guardTemp - 5, guardActive {
                 guardActive = false
                 reply("info thermal guard off")
@@ -245,6 +251,10 @@ do {
             }
         }
     case "set":
+        // An unwatched one-shot change could leave fans in manual mode forever
+        // with no thermal guard, so only real root (sudo) may do it. Everyone
+        // else must use `serve`, which is watched and auto-restores.
+        guard getuid() == 0 else { die("one-shot 'set' requires sudo; use 'smcfan serve' (fans auto-restore when it exits)") }
         let i = try fanIndex(args.dropFirst().first)
         guard let rpm = Double(args.dropFirst(2).first ?? "") else { die("missing rpm") }
         print("ok \(Int(try setRPM(i, rpm)))")

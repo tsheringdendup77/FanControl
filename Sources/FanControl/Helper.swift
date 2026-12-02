@@ -20,6 +20,16 @@ enum Helper {
         return true
     }
 
+    /// POSIX shell single-quoting: safe for any path, including ones containing quotes.
+    static func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// An AppleScript string literal with backslashes and quotes escaped.
+    static func appleScriptString(_ s: String) -> String {
+        "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    }
+
     struct InstallError: Error, CustomStringConvertible { let description: String }
 
     static func install() throws {
@@ -28,8 +38,9 @@ enum Helper {
         // Write a new file and rename it into place. Overwriting a signed binary in
         // place makes the kernel reject its pages (SIGKILL, "cs_invalid_page").
         let tmp = installedPath + ".new"
-        let sh = "mkdir -p '\(dir)' && rm -f '\(tmp)' && cp '\(src)' '\(tmp)' && chown root:wheel '\(tmp)' && chmod 4755 '\(tmp)' && mv -f '\(tmp)' '\(installedPath)'"
-        let script = "do shell script \"\(sh.replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges with prompt \"FanControl needs to install a helper to change fan speeds.\""
+        let q = shellQuote
+        let sh = "mkdir -p \(q(dir)) && rm -f \(q(tmp)) && cp \(q(src)) \(q(tmp)) && chown root:wheel \(q(tmp)) && chmod 4755 \(q(tmp)) && mv -f \(q(tmp)) \(q(installedPath))"
+        let script = "do shell script \(appleScriptString(sh)) with administrator privileges with prompt \"FanControl needs to install a helper to change fan speeds.\""
         var err: NSDictionary?
         NSAppleScript(source: script)?.executeAndReturnError(&err)
         if let err { throw InstallError(description: (err[NSAppleScript.errorMessage] as? String) ?? "Install cancelled") }

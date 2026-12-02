@@ -96,11 +96,11 @@ The helper can also be used directly from Terminal:
 
 ```bash
 H="/Library/Application Support/FanControl/smcfan"
-"$H" list           # show fans: actual / min / max / target RPM and mode
-"$H" set 0 4000     # set fan 0 to 4000 RPM (limited to the fan's range)
-                    # (one-shot commands are NOT watched; run "auto all" when done)
-"$H" auto all       # hand all fans back to macOS
-"$H" keys T         # dump temperature sensor keys
+"$H" list             # show fans: actual / min / max / target RPM and mode
+sudo "$H" set 0 4000   # set fan 0 to 4000 RPM (needs sudo; NOT watched,
+                       #   run "auto all" when done)
+"$H" auto all         # hand all fans back to macOS
+"$H" keys T           # dump temperature sensor keys
 ```
 
 Hardware test: `tests/helper_test.sh` checks the installed helper against your real fans, including the watchdog (app crash and freeze). It takes about 45 seconds, and the fans briefly spin up and end in Auto.
@@ -137,6 +137,13 @@ macOS's own protection also stays active: if the chip gets too hot, macOS slows 
 - A low *Constant RPM* under heavy load makes the Mac warmer and can slow it down (up to the 95 °C guard).
 - The helper is installed *setuid root* so speeds can change without a password prompt each time. Any local user or program can use it to change fan speeds, but only within the limits above.
 - This is a hobby project, not an Apple product. Use at your own risk.
+
+**Known limitations**
+
+- **Only click "Install Helper" for a copy of FanControl you trust.** The helper is installed from inside the app, and the app is not signed with an Apple Developer ID. Malware already running on your account could replace the helper inside the app before you install it, and your admin password would then install that program as root. Build it yourself from this repo, and keep it in `/Applications`.
+- **Run only one copy at a time.** If two copies run at once (e.g. with fast user switching), they will fight over the fans. Each copy keeps the fans safe, but the speed will jump around.
+- If both the app *and* its helper are force-killed together, fans stay at their last speed until FanControl is opened again or the Mac restarts. Everything else (crash, freeze, quit, logout) hands fans back to macOS automatically.
+
 
 ## How it works
 
