@@ -15,7 +15,8 @@ import SMCKit
 //     can't be read or looks wrong, nothing is written.
 //   * In serve mode, fans are handed back to macOS when the app exits, crashes,
 //     is force-quit, or stops sending heartbeats for 10 s, and manual fans are
-//     forced to max while the CPU/GPU is at or above 95 °C.
+//     forced to max while the CPU/GPU stays at or above 100 °C (or no
+//     temperature can be read at all).
 
 setvbuf(stdout, nil, _IOLBF, 0)
 
@@ -94,7 +95,9 @@ func restoreAll() { try? setAuto(Array(0..<fanCount)) }
 
 // MARK: Thermal guard
 
-let guardTemp = 95.0
+let guardTemp = 100.0        // Apple Silicon cores normally run in the 90s under load
+let guardRelease = 90.0
+let guardSustain = 3         // consecutive 1 s samples at/above guardTemp before acting
 let intelKeys: Set = ["TC0P", "TC0D", "TC0E", "TC0F", "TG0P", "TG0D"]
 let guardKeys: [String] = {
     let all = smc.allKeys().filter { $0.hasPrefix("T") && smc.double($0) != nil }
@@ -139,6 +142,7 @@ func serve() -> Never {
     var lastHeard = Date()
     var released = false          // fans were handed back after a missed heartbeat
     var guardActive = false
+    var hotSamples = 0
     var buffer = Data()
 
     func shutdown(_ why: String) -> Never {
@@ -210,14 +214,15 @@ func serve() -> Never {
             reply("info app not responding, fans returned to system control")
         }
 
-        // Thermal guard: manual fans go to max while hot (hysteresis 5 °C).
+        // Thermal guard: manual fans go to max while hot (with hysteresis).
         // If no temperature can be read at all, assume the worst.
         do {
             let t = hottest() ?? .infinity
-            if t >= guardTemp, !guardActive {
+            hotSamples = t >= guardTemp ? hotSamples + 1 : 0
+            if hotSamples >= guardSustain, !guardActive {
                 guardActive = true
                 reply(t.isFinite ? "info thermal guard on at \(Int(t)) C" : "info thermal guard on: no temperature readings")
-            } else if t < guardTemp - 5, guardActive {
+            } else if t < guardRelease, guardActive {
                 guardActive = false
                 reply("info thermal guard off")
             }

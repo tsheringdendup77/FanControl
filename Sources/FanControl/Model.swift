@@ -75,8 +75,10 @@ final class AppModel {
     @ObservationIgnored private var inFlight: Set<Int> = []        // fans with a helper call running
     @ObservationIgnored private let helper = HelperConnection()
     /// Above this temperature every manually controlled fan runs at max.
-    static let safetyTemp: Double = 95
+    static let safetyTemp: Double = 100
+    static let safetyRelease: Double = 90
     var safetyActive = false
+    @ObservationIgnored private var hotTicks = 0
 
     init() {
         do { smc = try SMC() } catch { lastError = "\(error)" }
@@ -150,10 +152,11 @@ final class AppModel {
         guard ensureHelper() else { return }
         helper.send("ping")   // heartbeat for the helper's watchdog
 
-        // Thermal safety with hysteresis: on at 95 °C, off below 90 °C.
+        // Thermal safety: on after two readings (~4 s) at >= 100 °C, off below 90 °C.
         // (The helper enforces the same rule on its own.)
         let hottest = sensors.filter { ["cpu", "gpu", "cpu-intel", "gpu-intel"].contains($0.id) }.compactMap(\.value).max() ?? 0
-        if hottest >= Self.safetyTemp { safetyActive = true } else if hottest < Self.safetyTemp - 5 { safetyActive = false }
+        hotTicks = hottest >= Self.safetyTemp ? hotTicks + 1 : 0
+        if hotTicks >= 2 { safetyActive = true } else if hottest < Self.safetyRelease { safetyActive = false }
 
         for fan in fans where !inFlight.contains(fan.id) {
             if let rpm = desiredRPM(fan) {

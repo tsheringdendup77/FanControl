@@ -126,7 +126,7 @@ FanControl is designed so it **can't leave your Mac in a harmful state**, even i
 | Only fan settings can be changed | The helper refuses to write anything except the three fan keys (`F<n>Md`, `F<n>Tg`, `Ftst`). |
 | App quits, crashes or is force-quit | The helper is a watchdog tied to the app. The moment the app goes away, fans are handed back to macOS. |
 | App freezes | The app checks in every 2 s. If it is silent for 10 s, fans are handed back to macOS. |
-| Mac gets hot | At **95 °C** (CPU/GPU), all manually controlled fans go to max until it drops below 90 °C. This is enforced both in the app and in the helper. |
+| Mac gets hot | If the CPU/GPU stays at **100 °C** for a few seconds, or temperatures can't be read at all, every manually controlled fan goes to max until it drops below 90 °C. This is enforced both in the app and in the helper. (Apple Silicon cores normally run in the 90s under load, so the guard doesn't react to short spikes.) |
 | Restart | Fan settings live in the SMC's working memory, not permanent storage. A restart always resets them to macOS defaults, and nothing is ever written to the Mac's firmware. |
 
 macOS's own protection also stays active: if the chip gets too hot, macOS slows it down and, in the extreme, shuts the Mac off.
@@ -134,7 +134,7 @@ macOS's own protection also stays active: if the chip gets too hot, macOS slows 
 **What to keep in mind**
 
 - Running fans at high speed all the time causes more fan wear and uses more battery than Auto, just as a Mac working hard would. **Sensor-based** mode is the best everyday choice.
-- A low *Constant RPM* under heavy load makes the Mac warmer and can slow it down (up to the 95 °C guard).
+- A low *Constant RPM* under heavy load makes the Mac warmer and can slow it down (up to the 100 °C guard).
 - The helper is installed *setuid root* so speeds can change without a password prompt each time. Any local user or program can use it to change fan speeds, but only within the limits above.
 - This is a hobby project, not an Apple product. Use at your own risk.
 

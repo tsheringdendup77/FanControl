@@ -12,7 +12,9 @@ LOG=$(mktemp); FIFO=$(mktemp -u)
 start_serve() { mkfifo "$FIFO"; "$H" serve < "$FIFO" > "$LOG" 2>&1 & exec 3> "$FIFO"; }
 stop_serve()  { exec 3>&-; rm -f "$FIFO"; sleep 3; }
 send() { echo "$*" >&3; }
-last_reply() { grep -E "^(ok|err)" "$LOG" | tail -1; }
+replies() { grep -cE "^(ok|err)" "$LOG"; }
+# Send a command and wait (up to 15 s) for its reply; prints the reply.
+ask() { local n; n=$(replies); send "$@"; for _ in $(seq 1 150); do [ "$(replies)" -gt "$n" ] && break; sleep 0.1; done; grep -E "^(ok|err)" "$LOG" | tail -1; }
 
 pgrep -x FanControl >/dev/null && { echo "Quit FanControl first."; exit 1; }
 
@@ -25,9 +27,9 @@ check "fan 0 manual" "$(mode 0)" "1"; check "fan 1 manual" "$(mode 1)" "1"
 send auto 1; sleep 4
 check "fan 1 back to system" "$(not_manual 1)" "yes"
 check "fan 0 stays manual after fan 1 auto" "$(mode 0)" "1"
-send set 0 99999; sleep 1; check "rpm clamped to max" "$(last_reply)" "ok set 0 6800"
-send set 0 nan;   sleep 1; check "nan rejected" "$(last_reply | cut -d' ' -f1)" "err"
-send set 5 3000;  sleep 1; check "bad fan index rejected" "$(last_reply | cut -d' ' -f1)" "err"
+check "rpm clamped to max" "$(ask set 0 99999)" "ok set 0 6800"
+check "nan rejected" "$(ask set 0 nan | cut -d' ' -f1)" "err"
+check "bad fan index rejected" "$(ask set 5 3000 | cut -d' ' -f1)" "err"
 stop_serve
 check "watchdog: app exit returns fan to system" "$(not_manual 0)" "yes"
 
